@@ -6,6 +6,7 @@ using Tanda.Domain.Abstractions;
 using Tanda.Domain.Entities;
 using Tanda.Domain.Rules;
 using Tanda.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 
 namespace Tanda.Web.Pages.Orders;
 
@@ -46,7 +47,7 @@ public class CreateModel(
         public int Quantity { get; set; } = 1;
 
         [Required(ErrorMessage = "Ingrese la fecha de entrega.")]
-        public DateOnly DeliveryDate { get; set; }
+        public DateOnly DeliveryDate { get; set; } = DateOnly.FromDateTime(DateTime.Today);
 
         public List<Guid> SelectedAdditionIds { get; set; } = [];
     }
@@ -119,7 +120,7 @@ public class CreateModel(
             return Page();
         }
 
-        // 5. Consulta capacidad y advierte sin interrumpir
+        // 5. Valida la capacidad disponible del día
         var capacity = await capacities.GetByDateAsync(Input.DeliveryDate, cancellationToken);
         var totalEsfuerzo = capacity?.TotalEsfuerzo ?? businessParameters.DefaultDailyCapacity;
         var committedEsfuerzo = capacity?.CommittedEsfuerzo ?? 0;
@@ -127,9 +128,12 @@ public class CreateModel(
 
         if (!CapacityCalculator.HasRoomFor(totalEsfuerzo, committedEsfuerzo, requiredEsfuerzo))
         {
-            var faltante = requiredEsfuerzo - CapacityCalculator.GetAvailable(totalEsfuerzo, committedEsfuerzo);
-            TempData["CapacityWarning"] =
-                $"Advertencia de capacidad: para la fecha {Input.DeliveryDate:dd/MM/yyyy} faltan {faltante} unidades de esfuerzo.";
+            var disponible = Math.Max(0, CapacityCalculator.GetAvailable(totalEsfuerzo, committedEsfuerzo));
+            ModelState.AddModelError(
+                "Input.DeliveryDate",
+                $"No hay capacidad para el {Input.DeliveryDate:dd/MM/yyyy}: el pedido requiere {requiredEsfuerzo} de esfuerzo y solo hay {disponible} disponible ({committedEsfuerzo} de {totalEsfuerzo} ya comprometido).");
+            await LoadLookupsAsync(cancellationToken);
+            return Page();
         }
 
         // 6. Genera número PED-{año}-{consecutivo}
@@ -164,7 +168,23 @@ public class CreateModel(
                 .ToList()
         };
 
-        // 8. Guarda y redirige
+        // 8. Registra el esfuerzo comprometido, guarda y redirige
+        var dailyCapacity = await db.DailyCapacities
+            .SingleOrDefaultAsync(c => c.Date == Input.DeliveryDate, cancellationToken);
+
+        if (dailyCapacity is null)
+        {
+            dailyCapacity = new DailyCapacity
+            {
+                Date = Input.DeliveryDate,
+                TotalEsfuerzo = totalEsfuerzo,
+                CommittedEsfuerzo = 0
+            };
+            db.DailyCapacities.Add(dailyCapacity);
+        }
+
+        dailyCapacity.CommittedEsfuerzo += requiredEsfuerzo;
+
         await orders.AddAsync(order, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
 
